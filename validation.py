@@ -110,8 +110,20 @@ def _context_keywords(scenario_key: str) -> set[str]:
     return words
 
 
+EURO_RE = re.compile(r"(?<![\d.,])(-?\d{1,3}(?:\.\d{3})+|-?\d+)(,\d+)?\s?(?:€|euros?\b)")
+
+
+def _allowed_euros(euros: dict) -> set[float]:
+    vals = {float(euros["capital_total"]), float(euros["diferencia_entre_fases"])}
+    vals.update(float(v) for v in euros["totales"].values())
+    vals.update(float(v) for v in euros["valor_final"].values())
+    for a in euros["por_activo"].values():
+        vals.update(float(v) for v in a.values())
+    return {abs(v) for v in vals}
+
+
 def validate_report(report: dict, portfolio: dict, scenario_key: str, impacts: dict,
-                    corr: dict | None = None) -> list[dict]:
+                    corr: dict | None = None, euros: dict | None = None) -> list[dict]:
     issues = []
 
     # 1. Estructura
@@ -238,6 +250,20 @@ def validate_report(report: dict, portfolio: dict, scenario_key: str, impacts: d
                                "detalle": f"Dice «{m.group(0)}» en la fase 2, pero la cartera se recupera "
                                           f"({impacts['diferencia_total_entre_fases_pp']:+.2f} pp entre fases)."})
                 break
+
+    # 3i. Importes en euros que no están en los datos (v1.5)
+    if euros:
+        permitidos = _allowed_euros(euros)
+        vistos = set()
+        for text in _iter_strings(report, prose_only=True):
+            for m in EURO_RE.finditer(text):
+                valor = abs(float(m.group(1).replace(".", "") + (m.group(2) or "").replace(",", ".")))
+                if valor in vistos:
+                    continue
+                vistos.add(valor)
+                if not any(abs(valor - v) <= 1 for v in permitidos):
+                    issues.append({"tipo": "importe_no_respaldado",
+                                   "detalle": f"Aparece '{m.group(0)}', que no está en los datos."})
 
     # 4. Confianza
     if str(report.get("confianza", "")).lower() not in {"alta", "media", "baja"}:

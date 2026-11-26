@@ -57,3 +57,26 @@ def compute_impacts(portfolio: dict[str, float], scenario_key: str) -> dict:
         "diferencia_total_entre_fases_pp": round(totales["fase_2"] - totales["fase_1"], 2),
         "movimiento_cartera_en_fase_2": movimiento(totales["fase_2"] - totales["fase_1"]),
     }
+
+
+def euro_results(impacts: dict, capital: dict[str, float]) -> dict:
+    """Traduce el impacto a euros a partir del capital de cada activo (v1.5).
+
+    Usa el capital exacto que introduce el usuario (no los pesos redondeados).
+    Los importes son acumulados desde el inicio del shock, igual que los %.
+    """
+    por_activo, tot = {}, {fase: 0.0 for fase in PHASES}
+    for fila in impacts["filas"]:
+        c = capital[fila["activo"]]
+        res = {fase: c * fila[f"{fase}_shock"] / 100 for fase in PHASES}
+        for fase in PHASES:
+            tot[fase] += res[fase]
+        por_activo[fila["activo"]] = {"capital": round(c), **{fase: round(v) for fase, v in res.items()}}
+    total = sum(capital[f["activo"]] for f in impacts["filas"])
+    return {
+        "capital_total": round(total),
+        "por_activo": por_activo,
+        "totales": {fase: round(v) for fase, v in tot.items()},
+        "valor_final": {fase: round(total + v) for fase, v in tot.items()},
+        "diferencia_entre_fases": round(tot["fase_2"] - tot["fase_1"]),
+    }

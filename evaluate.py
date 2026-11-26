@@ -23,7 +23,7 @@ from collections import Counter
 from pathlib import Path
 
 from correlations import compute_correlations
-from engine import compute_impacts
+from engine import compute_impacts, euro_results
 from llm import DEFAULT_MODEL, call_llm, parse_json
 from market_data import load_prices
 from prompts import PROMPT_VERSION, SYSTEM_PROMPT, build_user_prompt
@@ -42,7 +42,8 @@ PAUSA_SEGUNDOS = 5  # margen para el límite de peticiones del nivel gratuito
 def run_one(portfolio: dict, s_key: str, prices, api_key: str, model: str) -> dict:
     impacts = compute_impacts(portfolio, s_key)
     corr = compute_correlations(prices, portfolio, s_key)
-    user_prompt = build_user_prompt(portfolio, s_key, impacts, corr)
+    euros = euro_results(impacts, {a: w * 100 for a, w in portfolio.items()})  # 10.000 € en total
+    user_prompt = build_user_prompt(portfolio, s_key, impacts, corr, euros)
     raw, issues, intentos = "", [], 0
     for intentos in (1, 2):  # mismo criterio que la app: un reintento si el JSON no es válido
         try:
@@ -50,7 +51,7 @@ def run_one(portfolio: dict, s_key: str, prices, api_key: str, model: str) -> di
         except Exception as e:  # noqa: BLE001
             return {"intentos": intentos, "issues": [{"tipo": "error_api", "detalle": str(e)[:300]}], "raw": ""}
         try:
-            issues = validate_report(parse_json(raw), portfolio, s_key, impacts, corr)
+            issues = validate_report(parse_json(raw), portfolio, s_key, impacts, corr, euros)
             break
         except Exception as e:  # noqa: BLE001
             issues = [{"tipo": "json_invalido", "detalle": f"{e} (intento {intentos} de 2)"}]

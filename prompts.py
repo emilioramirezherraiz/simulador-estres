@@ -11,7 +11,7 @@ from correlations import classification_for_prompt, correlations_for_prompt
 from market_data import PROXIES
 from scenarios import PHASES, SCENARIOS, SUPUESTOS
 
-PROMPT_VERSION = "v1.4.2"
+PROMPT_VERSION = "v1.5"
 
 SYSTEM_PROMPT = """Eres un analista de riesgos de mercado con experiencia en tests de estrés de carteras. Tu tarea es explicar, de forma cualitativa y rigurosa, cómo un escenario de crisis se transmite a una cartera concreta.
 
@@ -30,6 +30,7 @@ REGLAS OBLIGATORIAS
 10. Cifras acumuladas: los shocks y las contribuciones de la fase 2 son acumulados desde el inicio del shock e incluyen la fase 1 (lee "definiciones"). Nunca presentes la fase 2 como un impacto adicional que se suma a la fase 1. Para describir lo que ocurre entre fases, usa "diferencia_entre_fases_pp" (por activo) y "diferencia_total_entre_fases_pp" (cartera): si es positiva, hubo una recuperación parcial; si es negativa, la caída se profundizó. Para describir la fase 2, guíate por "movimiento_en_fase_2" de cada activo y "movimiento_cartera_en_fase_2": si dice "recupera", el precio subió durante la fase 2 aunque la cifra acumulada siga siendo negativa; nunca digas en ese caso que el activo o la cartera siguen cayendo o que sus caídas se moderan.
 11. Origen de los datos y confianza: lee "origen_de_los_datos". Cita como base empírica solo la ventana histórica con la que se calibraron los datos; los demás precedentes son contexto, no datos. Si algún activo de la cartera usa un supuesto en lugar de datos de mercado, dilo en "limitaciones". El nivel de confianza lo asignan reglas fijas en "confianza_asignada": escribe en "confianza" exactamente ese nivel y, en "justificacion_confianza", explícalo con sus motivos, sin describir los datos como más sólidos de lo que son.
 12. Lenguaje: en todos los textos, nombra los activos por su nombre en español (el campo "nombre" de la cartera, por ejemplo "Bonos soberanos core"), nunca por su clave interna (como "bonos_core"), y no escribas nombres de campos de DATOS (como "correlacion_media_entre_riesgo"). Las claves solo van en el campo "activo" de "impacto_por_activo".
+13. Importes en euros: si DATOS incluye "importes_eur", cada vez que des el impacto de la cartera o de un activo, da la cifra en porcentaje y en euros (por ejemplo, "un 18,09 % (1.809 €)"). Usa solo los importes de "importes_eur", sin calcular otros; escríbelos sin decimales y con punto de miles. Los importes de la fase 2 también son acumulados desde el inicio del shock e incluyen la fase 1.
 
 FORMATO DE RESPUESTA
 Responde ÚNICAMENTE con un objeto JSON válido, sin texto antes ni después y sin bloques de código, con esta estructura exacta:
@@ -54,7 +55,7 @@ Escribe en español."""
 
 
 def build_user_prompt(portfolio: dict[str, float], scenario_key: str, impacts: dict,
-                      corr: dict | None = None) -> str:
+                      corr: dict | None = None, euros: dict | None = None) -> str:
     sc = SCENARIOS[scenario_key]
     datos = {
         "escenario": {
@@ -116,6 +117,17 @@ def build_user_prompt(portfolio: dict[str, float], scenario_key: str, impacts: d
     datos["confianza_asignada"] = assess_confidence(impacts, corr)
     if corr:
         datos["correlaciones"] = correlations_for_prompt(corr)
+    if euros:  # v1.5: el usuario introduce capital en euros
+        datos["importes_eur"] = {
+            "capital_total_eur": euros["capital_total"],
+            "resultado_cartera_eur": {f"{fase}_acumulado": v for fase, v in euros["totales"].items()},
+            "valor_final_cartera_eur": {f"{fase}": v for fase, v in euros["valor_final"].items()},
+            "diferencia_entre_fases_eur": euros["diferencia_entre_fases"],
+            "por_activo": {
+                a: {"capital_eur": v["capital"], "resultado_fase_1_eur": v["fase_1"], "resultado_fase_2_eur": v["fase_2"]}
+                for a, v in euros["por_activo"].items()
+            },
+        }
     return (
         "DATOS (calculados por el modelo cuantitativo; no los modifiques):\n"
         + json.dumps(datos, ensure_ascii=False, indent=2)

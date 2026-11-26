@@ -10,7 +10,7 @@ import pandas as pd
 import streamlit as st
 
 from correlations import compute_correlations
-from engine import compute_impacts
+from engine import compute_impacts, euro_results
 from llm import DEFAULT_MODEL, call_llm, parse_json
 from prompts import PROMPT_VERSION, SYSTEM_PROMPT, build_user_prompt
 from market_data import load_prices
@@ -19,10 +19,23 @@ from scenarios import ASSET_CLASSES, ASSET_SHORT, PHASES, SCENARIOS, SUPUESTOS
 from validation import validate_report
 
 LOG_PATH = Path("logs/runs.jsonl")
-DEFAULT_WEIGHTS = {
-    "rv_desarrollada": 40.0, "rv_emergente": 10.0, "bonos_core": 25.0,
-    "high_yield": 5.0, "oro": 10.0, "bitcoin": 5.0, "liquidez": 5.0,
+# Cartera de ejemplo en euros (10.000 € en total). El programa convierte los
+# importes en pesos (%) por dentro, así que los cálculos no cambian.
+DEFAULT_CAPITAL = {
+    "rv_desarrollada": 4000.0, "rv_emergente": 1000.0, "bonos_core": 2500.0,
+    "high_yield": 500.0, "oro": 1000.0, "bitcoin": 500.0, "liquidez": 500.0,
 }
+
+
+def eur(x: float, signo: bool = False) -> str:
+    """Formato español: 10.000 €, -1.809 €."""
+    s = f"{x:+,.0f}" if signo else f"{x:,.0f}"
+    return s.replace(",", ".") + " €"
+
+
+def pct(x: float, signo: bool = False) -> str:
+    """Porcentaje con coma decimal: -18,09 %."""
+    return (f"{x:+.2f}" if signo else f"{x:.1f}").replace(".", ",") + " %"
 
 
 def get_secret(name: str, default=None):
@@ -132,8 +145,8 @@ def render_correlations(corr: dict | None, fuente: str) -> None:
         st.caption("Excluidos del cálculo (" + "; ".join(notas) + "). La volatilidad se calcula sobre la parte cubierta.")
 
 
-def render_report(run: dict, scenario_key: str, portfolio: dict) -> None:
-    if run["escenario"] != scenario_key or run["cartera"] != portfolio:
+def render_report(run: dict, scenario_key: str, portfolio: dict, capital: dict) -> None:
+    if run["escenario"] != scenario_key or run["cartera"] != portfolio or run.get("capital_eur") != capital:
         st.info(
             f"El último informe se generó para «{SCENARIOS[run['escenario']]['nombre']}» con otra cartera o escenario. "
             "Pulsa «Generar informe» para analizar la selección actual."
@@ -230,34 +243,52 @@ col_left, col_right = st.columns(2)
 
 with col_left:
     st.subheader("1. Tu cartera")
-    st.caption("Indica el peso de cada clase de activo. Deben sumar 100 %.")
+    st.caption("Indica cuántos euros inviertes en cada clase de activo. El peso de cada uno se calcula solo.")
+    claves = list(ASSET_CLASSES)
+    if "capital" not in st.session_state:
+        st.session_state.capital = {k: DEFAULT_CAPITAL.get(k, 0.0) for k in claves}
+
+    def aplicar_cambios():
+        """Guarda los importes editados para recalcular la columna de pesos al momento."""
+        for fila, cambios in st.session_state["capital_editor"]["edited_rows"].items():
+            if "Capital (€)" in cambios:
+                st.session_state.capital[claves[int(fila)]] = float(cambios["Capital (€)"] or 0)
+
+    cap = st.session_state.capital
+    total_previo = sum(cap.values())
     df = pd.DataFrame({
-        "clave": list(ASSET_CLASSES),
+        "clave": claves,
         "Clase de activo": list(ASSET_CLASSES.values()),
-        "Peso (%)": [DEFAULT_WEIGHTS.get(k, 0.0) for k in ASSET_CLASSES],
+        "Capital (€)": [cap[k] for k in claves],
+        "Peso (%)": [cap[k] / total_previo * 100 if total_previo else 0.0 for k in claves],
     })
     edited = st.data_editor(
         df,
         column_config={
             "clave": None,
             "Clase de activo": st.column_config.TextColumn(disabled=True),
-            "Peso (%)": st.column_config.NumberColumn(min_value=0.0, max_value=100.0, step=1.0, format="%.1f"),
+            "Capital (€)": st.column_config.NumberColumn(min_value=0.0, step=100.0, format="%.0f €"),
+            "Peso (%)": st.column_config.NumberColumn(disabled=True, format="%.1f %%",
+                                                     help="Se calcula solo a partir del capital."),
         },
         hide_index=True,
         width="stretch",
-        key="portfolio_editor",
+        key="capital_editor",
+        on_change=aplicar_cambios,
     )
-    total = float(edited["Peso (%)"].fillna(0).sum())
-    portfolio = {
-        row["clave"]: float(row["Peso (%)"])
+    capital = {
+        row["clave"]: float(row["Capital (€)"])
         for _, row in edited.iterrows()
-        if pd.notna(row["Peso (%)"]) and row["Peso (%)"] > 0
+        if pd.notna(row["Capital (€)"]) and row["Capital (€)"] > 0
     }
-    weights_ok = abs(total - 100) < 0.01
+    capital_total = sum(capital.values())
+    # Pesos en % (siempre suman 100), que es lo que usan los cálculos.
+    portfolio = {a: round(c / capital_total * 100, 2) for a, c in capital.items()} if capital_total > 0 else {}
+    weights_ok = capital_total > 0
     if weights_ok:
-        st.caption(f"Total: {total:.1f} %")
+        st.caption(f"Capital total: {eur(capital_total)}")
     else:
-        st.error(f"Los pesos suman {total:.1f} %. Ajústalos para que sumen 100 %.")
+        st.error("Introduce algún importe para analizar la cartera.")
 
 with col_right:
     st.subheader("2. Escenario de crisis")
@@ -285,21 +316,26 @@ if not weights_ok or not portfolio:
 
 impacts = compute_impacts(portfolio, scenario_key)
 
+euros = euro_results(impacts, capital)
+t1, t2 = impacts["totales"]["fase_1"], impacts["totales"]["fase_2"]
 m1, m2 = st.columns(2)
-m1.metric(PHASES["fase_1"], f"{impacts['totales']['fase_1']:+.2f} %",
+m1.metric(PHASES["fase_1"], f"{eur(euros['totales']['fase_1'], signo=True)} ({pct(t1, signo=True)})",
           help=f"Del {sc['ventana_estres']['inicio']} al {sc['fases']['fase_1']['fin']}.")
-m2.metric(PHASES["fase_2"], f"{impacts['totales']['fase_2']:+.2f} %",
-          f"{impacts['diferencia_total_entre_fases_pp']:+.2f} pp frente a la fase 1",
+m2.metric(PHASES["fase_2"], f"{eur(euros['totales']['fase_2'], signo=True)} ({pct(t2, signo=True)})",
+          f"{eur(euros['diferencia_entre_fases'], signo=True)} frente a la fase 1",
           help=f"Acumulado del {sc['ventana_estres']['inicio']} al {sc['fases']['fase_2']['fin']}; incluye la fase 1.")
+st.caption(f"Sobre un capital de {eur(euros['capital_total'])}: al final de la fase 1 la cartera valdría "
+           f"{eur(euros['valor_final']['fase_1'])} y al final de la fase 2, {eur(euros['valor_final']['fase_2'])}.")
 
 tabla = pd.DataFrame([
     {
         "Clase de activo": f["nombre"],
+        "Capital (€)": eur(euros["por_activo"][f["activo"]]["capital"]),
         "Peso (%)": f["peso"],
         "Shock fase 1 (%)": f["fase_1_shock"],
-        "Contribución fase 1 (pp)": f["fase_1_contrib"],
+        "Resultado fase 1 (€)": eur(euros["por_activo"][f["activo"]]["fase_1"], signo=True),
         "Shock fase 2 (%)": f["fase_2_shock"],
-        "Contribución fase 2 (pp)": f["fase_2_contrib"],
+        "Resultado fase 2 (€)": eur(euros["por_activo"][f["activo"]]["fase_2"], signo=True),
         "Origen": f["origen"],
     }
     for f in impacts["filas"]
@@ -322,7 +358,7 @@ st.divider()
 st.subheader("4. Informe narrativo")
 
 if st.button("Generar informe", type="primary", disabled=not api_key):
-    user_prompt = build_user_prompt(portfolio, scenario_key, impacts, corr)
+    user_prompt = build_user_prompt(portfolio, scenario_key, impacts, corr, euros)
     report, raw, issues, intentos = None, "", [], 0
     for intentos in (1, 2):  # si la respuesta no es un JSON válido, se pide una vez más
         with st.spinner("Generando el informe..." if intentos == 1 else "Respuesta mal formada, generando de nuevo..."):
@@ -333,7 +369,7 @@ if st.button("Generar informe", type="primary", disabled=not api_key):
                 st.stop()
         try:
             report = parse_json(raw)
-            issues = validate_report(report, portfolio, scenario_key, impacts, corr)
+            issues = validate_report(report, portfolio, scenario_key, impacts, corr, euros)
             break
         except Exception as e:  # noqa: BLE001
             report = None
@@ -345,6 +381,7 @@ if st.button("Generar informe", type="primary", disabled=not api_key):
         "modelo": model,
         "escenario": scenario_key,
         "cartera": portfolio,
+        "capital_eur": capital,
         "totales": impacts["totales"],
         "correlaciones_medias": ({p: {k: corr[p][k] for k in ("correlacion_media", "correlacion_media_entre_riesgo",
                                                          "correlacion_media_riesgo_refugio")}
@@ -361,7 +398,7 @@ if st.button("Generar informe", type="primary", disabled=not api_key):
     save_run(run)
 
 if st.session_state.last_run:
-    render_report(st.session_state.last_run, scenario_key, portfolio)
+    render_report(st.session_state.last_run, scenario_key, portfolio, capital)
 
 if st.session_state.runs:
     st.divider()
